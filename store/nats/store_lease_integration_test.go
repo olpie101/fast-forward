@@ -153,12 +153,7 @@ func TestLeasesIntegration(t *testing.T) {
 	})
 
 	t.Run("wrong_revision_on_update", func(t *testing.T) {
-		// P1-3: passing characterization of buggy current behavior. Bump
-		// versionKV revision between obtainLeases and releaseLeases(_, _, true)
-		// so versionKV.Update at store.go:319 fails. Per store.go:317-326 the
-		// Update error returns BEFORE the writeLeaseKV.Delete at store.go:323
-		// — the lease key leaks. Pin the leak so a future production fix
-		// flips the assertion.
+		// A rejected version CAS must not prevent releasing the write lease.
 		h := newHarness(t, "order")
 
 		aggID := uuid.New()
@@ -185,13 +180,8 @@ func TestLeasesIntegration(t *testing.T) {
 			t.Fatalf("err = %q, want substring %q", err.Error(), "unable to update aggregate version")
 		}
 
-		// BUG: store.go:317-326 — on versionKV.Update failure (line 319-321)
-		// releaseLeases returns before reaching writeLeaseKV.Delete (line 323),
-		// leaking the lease. Desired: lease must be released even when version
-		// update fails. Asserting current leak to detect drift; flip
-		// assertion when bug is fixed.
-		if _, _, err := h.store.writeLeaseKV.Get(ctx, key); errors.Is(err, nats.ErrKeyNotFound) {
-			t.Fatalf("lease was deleted; current buggy behavior leaks the lease — flip this assertion when store.go:317-326 is fixed")
+		if _, _, err := h.store.writeLeaseKV.Get(ctx, key); !errors.Is(err, nats.ErrKeyNotFound) {
+			t.Fatalf("lease leaked after update failure: %v", err)
 		}
 	})
 }
