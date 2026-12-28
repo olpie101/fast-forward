@@ -54,6 +54,7 @@ type versionInfo struct {
 	next         uint64
 	rev          uint64
 	finalVersion uint64
+	leaseRev     uint64
 }
 
 func defaultStoreOptions() []StoreOption {
@@ -99,8 +100,9 @@ func New(nc *nats.Conn, enc codec.Encoding, opts ...StoreOption) (*Store, error)
 	return s, nil
 }
 
-// Insert inserts events into the store.
-func (s *Store) Insert(ctx context.Context, evts ...event.Event) error {
+// Insert inserts events into the store. A publish error may leave a prefix of
+// the batch persisted. Read the current history before retrying a failed write.
+func (s *Store) Insert(ctx context.Context, evts ...event.Event) (err error) {
 	// Validate within-batch aggregate-version contiguity before acquiring any
 	// lease or version state, so a rejected batch leaves no side effects.
 	if err := validateBatchVersionContiguity(evts); err != nil {
@@ -111,15 +113,12 @@ func (s *Store) Insert(ctx context.Context, evts ...event.Event) error {
 	if err != nil {
 		return err
 	}
-	// versionKV is advanced only after the publish loop completes
-	// successfully. committed is read by reference when the deferred release
-	// runs, so a rejected/failed insert releases the lease without bumping
-	// versionKV.
 	committed := false
 	defer func() {
-		rErr := s.releaseLeases(ctx, leases, committed)
-		if rErr != nil {
-			s.logger.Errorw("unable to release leases")
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if releaseErr := s.releaseLeases(cleanupCtx, leases, committed); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
 		}
 	}()
 
@@ -142,8 +141,7 @@ func (s *Store) Insert(ctx context.Context, evts ...event.Event) error {
 		)
 
 		if err != nil {
-			s.logger.Errorw("err inserting events", "error", err, "subject", m.Subject)
-			return err
+			return fmt.Errorf("publish %q: %w", m.Subject, err)
 		}
 	}
 	committed = true
@@ -321,23 +319,21 @@ func (s *Store) obtainLeases(ctx context.Context, evts []event.Event) (obtained 
 		}
 	}
 
-	// keys := maps.Keys(found)
-	obtained = make(map[string]versionInfo, len(found))
-
-	//release any leases previously obtained
+	// Keep the acquired map available to cleanup even when returning nil.
+	acquired := make(map[string]versionInfo, len(found))
 	defer func() {
 		if err == nil {
 			return
 		}
-
-		rErr := s.releaseLeases(ctx, obtained, false)
-		if rErr != nil {
-			s.logger.Errorw("unable to release leases after failed obtained")
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if releaseErr := s.releaseLeases(cleanupCtx, acquired, false); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
 		}
 	}()
 
 	for k, v := range found {
-		_, err := s.writeLeaseKV.Create(ctx, k, &kv.NilValue{})
+		leaseRev, err := s.writeLeaseKV.Create(ctx, k, &kv.NilValue{})
 		if err != nil {
 			natsErr := &nats.APIError{}
 			if ok := errors.As(err, &natsErr); ok && natsErr.ErrorCode == nats.JSErrCodeStreamWrongLastSequence {
@@ -345,6 +341,8 @@ func (s *Store) obtainLeases(ctx context.Context, evts []event.Event) (obtained 
 			}
 			return nil, err
 		}
+		v.leaseRev = leaseRev
+		acquired[k] = v
 		ver, rev, err := s.getOrCreateCurrentVersion(ctx, k)
 		if err != nil {
 			return nil, err
@@ -354,26 +352,25 @@ func (s *Store) obtainLeases(ctx context.Context, evts []event.Event) (obtained 
 			v.current = v.next - 1
 		}
 		v.rev = rev
-		obtained[k] = v
+		acquired[k] = v
 	}
 
-	return obtained, nil
+	return acquired, nil
 }
 
 func (s *Store) releaseLeases(ctx context.Context, leases map[string]versionInfo, updateVersion bool) error {
+	var cleanupErr error
 	for k, v := range leases {
 		if updateVersion {
-			_, err := s.versionKV.Update(ctx, k, &kv.UInt64Value{Value: v.finalVersion}, v.rev)
-			if err != nil {
-				return fmt.Errorf("unable to update aggregate version: %w", err)
+			if _, err := s.versionKV.Update(ctx, k, &kv.UInt64Value{Value: v.finalVersion}, v.rev); err != nil {
+				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("unable to update aggregate version for %s: %w", k, err))
 			}
 		}
-		err := s.writeLeaseKV.Delete(ctx, k)
-		if err != nil {
-			return err
+		if err := s.writeLeaseKV.Delete(ctx, k, nats.LastRevision(v.leaseRev)); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("release write lease for %s: %w", k, err))
 		}
 	}
-	return nil
+	return cleanupErr
 }
 
 func (s *Store) getOrCreateCurrentVersion(ctx context.Context, key string) (uint64, uint64, error) {
@@ -382,27 +379,27 @@ func (s *Store) getOrCreateCurrentVersion(ctx context.Context, key string) (uint
 	if err != nil && !notFound {
 		return 0, 0, err
 	}
-	if notFound {
-		seed, err := s.reconcileVersionFromStream(ctx, key)
-		if err != nil {
-			return 0, 0, err
-		}
-		rev, err = s.versionKV.Create(ctx, key, &kv.UInt64Value{Value: seed})
-		if err != nil {
-			return 0, 0, err
-		}
-		return seed, rev, nil
+	// Always check the stream while holding the event write lease. A crash,
+	// failed publish, or failed update can leave an existing cache entry stale.
+	stored, err := s.reconcileVersionFromStream(ctx, key)
+	if err != nil {
+		return 0, 0, err
 	}
-	return v.Value, rev, nil
+	if notFound {
+		rev, err = s.versionKV.Create(ctx, key, &kv.UInt64Value{Value: stored})
+		if err != nil {
+			return 0, 0, err
+		}
+		return stored, rev, nil
+	}
+	// Retention can remove previously published events. Never move behind
+	// the last version recorded in KV just because the stream was pruned.
+	return max(stored, v.Value), rev, nil
 }
 
 // reconcileVersionFromStream derives the latest committed aggregate version for
-// a write-lease key from the event stream. It is called ONLY from the not-found
-// branch of getOrCreateCurrentVersion (cold key), so it never runs on the hot
-// path. A missing last message (ErrMsgNotFound) means the aggregate has no
-// events yet and reconciles to version 0 (preserving the prior seed-0
-// behavior); all other errors propagate so a transient failure never seeds a
-// stale baseline into versionKV.
+// a write-lease key from the event stream. A missing last message yields zero;
+// all other errors propagate rather than trusting a potentially stale KV entry.
 func (s *Store) reconcileVersionFromStream(ctx context.Context, key string) (uint64, error) {
 	name, id, ok := strings.Cut(key, ".")
 	if !ok {

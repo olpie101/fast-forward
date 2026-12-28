@@ -238,27 +238,25 @@ func TestReleaseLeasesUpdateError(t *testing.T) {
 	if want := "unable to update aggregate version"; !strings.HasPrefix(err.Error(), want) {
 		t.Fatalf("releaseLeases() error = %q, want prefix %q", err.Error(), want)
 	}
-	if len(writeKV.deletes) != 0 {
-		t.Fatalf("deletes = %#v, want none after update error", writeKV.deletes)
-	}
+	assertStringsEqual(t, writeKV.deletes, []string{"order.1"})
 }
 
-func TestGetOrCreateCurrentVersionFound(t *testing.T) {
-	versionKV := &fakeKeyValuer[*kv.UInt64Value]{
-		getValue: &kv.UInt64Value{Value: 12},
-		getRev:   34,
+func TestGetOrCreateCurrentVersionPreservesKnownVersionAfterRetention(t *testing.T) {
+	h := newHarness(t, "order")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	key := "order." + uuid.NewString()
+	// The version entry can outlive all retained history.
+	wantRev, err := h.store.versionKV.Put(ctx, key, &kv.UInt64Value{Value: 12})
+	if err != nil {
+		t.Fatal(err)
 	}
-	s := Store{versionKV: versionKV}
-
-	value, rev, err := s.getOrCreateCurrentVersion(context.Background(), "order.1")
+	value, rev, err := h.store.getOrCreateCurrentVersion(ctx, key)
 	if err != nil {
 		t.Fatalf("getOrCreateCurrentVersion() error = %v", err)
 	}
-	if value != 12 || rev != 34 {
-		t.Fatalf("value, rev = %d, %d; want 12, 34", value, rev)
-	}
-	if len(versionKV.creates) != 0 {
-		t.Fatalf("creates = %#v, want none", versionKV.creates)
+	if value != 12 || rev != wantRev {
+		t.Fatalf("value, rev = %d, %d; want 12, %d", value, rev, wantRev)
 	}
 }
 
