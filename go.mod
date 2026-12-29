@@ -1,8 +1,6 @@
 module github.com/olpie101/fast-forward
 
-go 1.23.0
-
-toolchain go1.23.9
+go 1.27.0
 
 require (
 	github.com/gobeam/stringy v0.0.7

@@ -3,6 +3,34 @@
 
  This library implements many interfaces using [nats](https://nats.io/) as the backbone.
 
+## Typed endpoint middleware
+
+`micro.Chain` wraps a typed handler in middlewares that keep its request and
+response types, so using one on a request it doesn't support fails to compile.
+A middleware that needs settings is a generic method (Go 1.27) on a type that
+holds them:
+
+```go
+type Captcha struct{ action string }
+
+type HasToken interface{ GetToken() string }
+
+func (c Captcha) Require[R HasToken, T any](next micro.HandlerTyped[R, T]) micro.HandlerTyped[R, T] {
+    return func(ctx context.Context, req R) (T, error) {
+        if err := check(ctx, c.action, req.GetToken()); err != nil {
+            var zero T
+            return zero, err
+        }
+        return next(ctx, req)
+    }
+}
+
+h := micro.Chain(svc.register, Captcha{"signup"}.Require, Audit)
+```
+
+The first middleware runs first. All of them run inside the endpoint's and the
+service's untyped middlewares, so the request logger also sees what they reject.
+
 ## Aggregate repository
 
 Import `github.com/olpie101/fast-forward/modelrepo` to work with a typed,
