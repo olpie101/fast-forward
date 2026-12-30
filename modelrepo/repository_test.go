@@ -211,7 +211,7 @@ func TestSaveRecoversFromPartiallyPublishedBatch(t *testing.T) {
 	}
 }
 
-func TestSaveRecoversFromFailedVersionUpdate(t *testing.T) {
+func TestSaveSucceedsDespiteFailedVersionUpdate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	faults := &versionKVFaults{}
@@ -225,11 +225,13 @@ func TestSaveRecoversFromFailedVersionUpdate(t *testing.T) {
 	if err := repo.Save(ctx, d); err != nil {
 		t.Fatal(err)
 	}
-	updateErr := errors.New("version KV update unavailable")
-	faults.updateErr = updateErr
+	faults.updateErr = errors.New("version KV update unavailable")
 	d.rename("accepted, metadata failed")
-	if err := repo.Save(ctx, d); !errors.Is(err, modelrepo.ErrInsertOutcomeUnknown) || !errors.Is(err, updateErr) {
-		t.Fatalf("Save when metadata update fails: got %v, want ErrInsertOutcomeUnknown wrapping %v", err, updateErr)
+	if err := repo.Save(ctx, d); err != nil {
+		t.Fatalf("Save when only the metadata update fails: got %v, want nil", err)
+	}
+	if d.Version != 2 || len(d.AggregateChanges()) != 0 {
+		t.Fatalf("stored insert not committed: version=%d, pending=%d", d.Version, len(d.AggregateChanges()))
 	}
 	faults.updateErr = nil
 	latest, err := repo.Fetch(ctx, d.ID)
