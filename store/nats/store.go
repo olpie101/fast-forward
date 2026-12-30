@@ -102,6 +102,8 @@ func New(nc *nats.Conn, enc codec.Encoding, opts ...StoreOption) (*Store, error)
 
 // Insert inserts events into the store. A publish error may leave a prefix of
 // the batch persisted. Read the current history before retrying a failed write.
+// Once every event is stored Insert succeeds, even if it can't release its leases
+// or update the cached version; it logs that instead.
 func (s *Store) Insert(ctx context.Context, evts ...event.Event) (err error) {
 	// Validate within-batch aggregate-version contiguity before acquiring any
 	// lease or version state, so a rejected batch leaves no side effects.
@@ -117,9 +119,18 @@ func (s *Store) Insert(ctx context.Context, evts ...event.Event) (err error) {
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		if releaseErr := s.releaseLeases(cleanupCtx, leases, committed); releaseErr != nil {
-			err = errors.Join(err, releaseErr)
+		releaseErr := s.releaseLeases(cleanupCtx, leases, committed)
+		if releaseErr == nil {
+			return
 		}
+		if committed {
+			// The events are stored, so an error could make the caller write them
+			// again. The next insert reads the version from the stream, and a
+			// lease that is left behind expires.
+			s.logger.Errorw("events inserted, but cleanup failed", "err", releaseErr)
+			return
+		}
+		err = errors.Join(err, releaseErr)
 	}()
 
 	msgs, err := s.genPublishMsgs(evts, leases)
